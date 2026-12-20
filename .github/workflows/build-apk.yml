@@ -1,0 +1,183 @@
+name: Build & Sign Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+concurrency:
+  group: android-signed-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-signed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Detect Android project root
+        id: root
+        run: |
+          if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          else
+            FOUND=$(find . -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)
+            if [ -z "$FOUND" ]; then
+              echo "::error::Could not find settings.gradle.kts in repo!"
+              exit 1
+            fi
+            echo "dir=$(dirname "$FOUND")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK (with pre-installed fallback)
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+
+          SDKMANAGER=""
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          elif [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          fi
+
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" || true
+          fi
+          echo "sdk.dir=$SDK_DIR" > "${{ steps.root.outputs.dir }}/local.properties"
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+          cache-read-only: false
+
+      - name: Compile Release APK (with CRLF fix & retry fallback)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -o pipefail
+          if [ -f "gradlew" ]; then
+            sed -i 's/\r$//' gradlew || true
+            chmod +x gradlew || true
+            CMD="./gradlew"
+          else
+            CMD="gradle"
+          fi
+
+          if ! $CMD assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log; then
+            echo "::warning::Initial build failed — cleaning partial caches and retrying..."
+            rm -rf ~/.gradle/caches/modules-2/files-2.1/*/*.part 2>/dev/null || true
+            $CMD clean assembleRelease --no-daemon --refresh-dependencies --stacktrace 2>&1 | tee build-retry.log
+          fi
+
+      - name: Align, Sign & Verify APK
+        id: sign
+        working-directory: ${{ steps.root.outputs.dir }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          # Prefer unsigned release APK and exclude signed-out folder
+          RAW_APK=$(find . -not -path "./signed-out/*" -path "*/outputs/apk/release/*-unsigned.apk" -type f | head -n 1 || true)
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK=$(find . -not -path "./signed-out/*" -path "*/outputs/apk/release/*.apk" -type f | head -n 1 || true)
+          fi
+          if [ -z "$RAW_APK" ] || [ ! -s "$RAW_APK" ]; then
+            echo "::error::Compiled release APK not found or empty!"
+            exit 1
+          fi
+          echo "Found APK: $RAW_APK"
+
+          # Locate newest zipalign & apksigner safely
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name zipalign -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$ZIPALIGN" ] || [ -z "$APKSIGNER" ]; then
+            echo "::error::zipalign or apksigner missing in $ANDROID_HOME/build-tools!"
+            exit 1
+          fi
+          
+          # Use GitHub Secrets when all 4 are configured; otherwise generate PKCS12 keystore (min 6-char password)
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "Using repository signing keystore from GitHub Secrets..."
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > release.keystore
+            KS_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            K_PASS="$KEY_PASSWORD"
+          else
+            echo "::warning::Signing secrets not set — generating PKCS12 keystore with alias Reikuron."
+            KS_PASS="123456"
+            ALIAS="Reikuron"
+            K_PASS="123456"
+            keytool -genkeypair -noprompt \
+              -keystore release.keystore \
+              -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias "$ALIAS" \
+              -storepass "$KS_PASS" -keypass "$K_PASS" \
+              -dname "CN=SSC Comeback, OU=Study, O=Personal, L=Dhaka, S=Dhaka, C=BD"
+          fi
+
+          rm -rf signed-out
+          mkdir -p signed-out
+
+          "$ZIPALIGN" -f -p 4 "$RAW_APK" signed-out/ssc-comeback-aligned.apk
+          "$APKSIGNER" sign \
+            --ks release.keystore \
+            --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$K_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out signed-out/ssc-comeback-signed.apk \
+            signed-out/ssc-comeback-aligned.apk
+
+          "$APKSIGNER" verify --verbose --print-certs signed-out/ssc-comeback-signed.apk
+          rm -f release.keystore signed-out/ssc-comeback-aligned.apk
+
+          # Normalize artifact path cleanly
+          if [ "${{ steps.root.outputs.dir }}" = "." ]; then
+            echo "apk_path=signed-out/ssc-comeback-signed.apk" >> "$GITHUB_OUTPUT"
+          else
+            echo "apk_path=${{ steps.root.outputs.dir }}/signed-out/ssc-comeback-signed.apk" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload Signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SSC-Comeback-Signed-APK
+          path: ${{ steps.sign.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Error Logs on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-error-logs
+          path: |
+            **/build.log
+            **/build-retry.log
+          if-no-files-found: ignore
+          retention-days: 7
